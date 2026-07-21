@@ -209,39 +209,63 @@ function html(body, status = 200) {
 }
 
 function deniedPage() {
-  return '<!doctype html><meta charset=utf-8><title>Link expired</title><body style="font:16px system-ui;background:#0a0a0a;color:#eee;display:grid;place-items:center;height:100vh;margin:0"><div>This watch link is invalid or has expired.</div>';
+  return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Live stream · Aircast</title>
+<body style="margin:0;height:100vh;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:rgba(255,255,255,.8);font:14px/1.4 system-ui,sans-serif;text-align:center;padding:24px">
+<svg viewBox="0 0 24 24" width=32 height=32 fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M10.66 6H14a2 2 0 0 1 2 2v2.34l1 1L22 8v8"/><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2l10 10Z"/><line x1=2 x2=22 y1=2 y2=22/></svg>
+<p>This link is invalid, expired, or has been revoked.</p>`;
 }
 
+// playerPage mirrors the aircast-web watch view: a full-bleed object-contain
+// video on black with no native chrome, and centered spinner / error overlays
+// using the same icons and copy.
 function playerPage(camera, search) {
   const whepUrl = '/whep/' + encodeURIComponent(camera) + search;
   return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>${escapeHtml(camera)} · Aircast</title>
-<body style="margin:0;background:#000;display:grid;place-items:center;height:100vh;font:14px system-ui;color:#bbb">
-<video id=v autoplay playsinline muted controls style="max-width:100vw;max-height:100vh"></video>
-<div id=s style="position:fixed;top:12px;left:12px;padding:6px 10px;border-radius:8px;background:#111a">connecting…</div>
+<title>Live stream · Aircast</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#000}
+#v{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+#o{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:rgba(255,255,255,.8);font:14px/1.4 system-ui,sans-serif;text-align:center;padding:24px}
+#o.hide{display:none}#o svg{width:32px;height:32px}
+.spin{animation:sp 1s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+#b{margin-top:8px;border:1px solid rgba(255,255,255,.3);border-radius:6px;padding:6px 16px;background:none;color:rgba(255,255,255,.9);font:14px system-ui,sans-serif;cursor:pointer}
+#b:hover{background:rgba(255,255,255,.1)}#b.hide{display:none}
+</style>
+<body>
+<video id=v playsinline muted autoplay></video>
+<div id=o><span id=ic></span><p id=m>Connecting…</p><button id=b class=hide>Try again</button></div>
 <script>
-const v=document.getElementById('v'),s=document.getElementById('s');
+const V=document.getElementById('v'),O=document.getElementById('o'),IC=document.getElementById('ic'),M=document.getElementById('m'),B=document.getElementById('b');
+const SPIN='<svg viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round class=spin><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+const OFF='<svg viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M10.66 6H14a2 2 0 0 1 2 2v2.34l1 1L22 8v8"/><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2l10 10Z"/><line x1=2 x2=22 y1=2 y2=22/></svg>';
+let pc;
+function show(kind,text,retry){O.classList.remove('hide');IC.innerHTML=kind==='spin'?SPIN:OFF;M.textContent=text;B.classList.toggle('hide',!retry)}
+function hide(){O.classList.add('hide')}
 async function play(){
-  const pc=new RTCPeerConnection();
+  if(pc){try{pc.close()}catch(e){}}
+  show('spin','Connecting…',false);
+  pc=new RTCPeerConnection();
   pc.addTransceiver('video',{direction:'recvonly'});
   pc.addTransceiver('audio',{direction:'recvonly'});
   // Cloudflare's answer doesn't associate the track with a MediaStream, so
   // e.streams[0] is empty — build the stream from the track itself.
   const ms=new MediaStream();
-  pc.ontrack=e=>{ms.addTrack(e.track);v.srcObject=ms;s.style.display='none'};
-  pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed'){s.style.display='';s.textContent='connection lost — retrying…';setTimeout(play,2000)}};
+  pc.ontrack=e=>{ms.addTrack(e.track);V.srcObject=ms;hide()};
+  pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed')show('off','Could not connect to the stream.',true)};
   await pc.setLocalDescription(await pc.createOffer());
   await new Promise(r=>{if(pc.iceGatheringState==='complete')return r();pc.addEventListener('icegatheringstatechange',()=>pc.iceGatheringState==='complete'&&r());setTimeout(r,1500)});
-  const res=await fetch(${JSON.stringify(whepUrl)},{method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp});
-  if(!res.ok){s.textContent='not live yet — retrying…';return setTimeout(play,3000)}
+  let res;
+  try{res=await fetch(${JSON.stringify(whepUrl)},{method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp})}
+  catch(e){return show('off','Could not connect to the stream.',true)}
+  if(res.status===403)return show('off','This link is invalid, expired, or has been revoked.',false);
+  if(res.status===409)return show('off','The stream is offline right now.',true);
+  if(!res.ok)return show('off','Could not connect to the stream.',true);
   await pc.setRemoteDescription({type:'answer',sdp:await res.text()});
 }
+B.onclick=play;
 play();
 </script>`;
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // Exported for unit tests (Node import); ignored by the Workers runtime.
