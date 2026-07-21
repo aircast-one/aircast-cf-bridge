@@ -5,9 +5,10 @@ published to Cloudflare Realtime — and keeps working when `aircast-api` is dow
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/aircast-one/aircast-cf-bridge)
 
-One-click deploy into **your own** Cloudflare account, then paste the two keys
-your device shows (Settings → Public viewer) plus your Realtime app secret. The
-device UI walks you through it.
+One-click deploy into **your own** Cloudflare account. The deploy flow prompts
+for the **two keys** your device shows (Settings → Public viewer) — that's the
+whole setup. Your Cloudflare app secret is sent by the device automatically, so
+you never paste it. The device UI walks you through it.
 
 ## Why
 

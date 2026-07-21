@@ -89,7 +89,33 @@ test('WHEP bridges offer->answer via Cloudflare and returns the answer SDP', asy
   const pull = calls.find((c) => c.u.includes('/tracks/new'));
   assert.equal(pull.body.tracks[0].sessionId, 'pub-sess');
   assert.equal(pull.body.tracks[0].location, 'remote');
-  assert.equal(pull.auth, 'Bearer sekret');
+  assert.equal(pull.auth, 'Bearer sekret'); // falls back to env.CF_APP_SECRET when the record has none
+});
+
+test('WHEP uses the device-supplied secret from KV over env.CF_APP_SECRET', async () => {
+  const e = env({ CF_APP_SECRET: 'env-fallback' });
+  await e.SESSIONS.put('cam:cam', JSON.stringify({ appId: 'app123', sessionId: 'pub-sess', track: 'video', secret: 'device-secret' }));
+
+  let auth = null;
+  globalThis.fetch = async (u, init) => {
+    auth = init.headers.Authorization;
+    if (String(u).endsWith('/sessions/new')) return new Response(JSON.stringify({ sessionId: 'sub-sess' }));
+    return new Response(JSON.stringify({ sessionDescription: { type: 'answer', sdp: 'v=0\nanswer' } }));
+  };
+
+  const q = await signedQuery(e, 'cam');
+  await worker.fetch(new Request('https://w/whep/cam' + q, { method: 'POST', body: 'v=0\noffer' }), e);
+  assert.equal(auth, 'Bearer device-secret');
+});
+
+test('PUT /session stores a device-supplied secret', async () => {
+  const e = env();
+  await worker.fetch(new Request('https://w/session/cam', {
+    method: 'PUT', headers: { Authorization: 'Bearer device-tok' },
+    body: JSON.stringify({ appId: 'app123', sessionId: 'pub1', track: 'video', secret: 's3cr3t' }),
+  }), e);
+  const rec = JSON.parse(await e.SESSIONS.get('cam:cam'));
+  assert.equal(rec.secret, 's3cr3t');
 });
 
 test('WHEP is 409 when the camera is not publishing', async () => {

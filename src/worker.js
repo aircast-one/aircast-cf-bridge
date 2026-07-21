@@ -12,7 +12,7 @@
 // check that also survives the backend being down.
 //
 // Routes:
-//   PUT    /session/:camera        device -> store {appId, sessionId, track}   (Bearer DEVICE_TOKEN)
+//   PUT    /session/:camera        device -> store {appId, sessionId, track, secret}  (Bearer DEVICE_TOKEN)
 //   DELETE /session/:camera        device -> clear                             (Bearer DEVICE_TOKEN)
 //   GET    /watch/:camera?exp&sig  viewer -> minimal HTML player               (signed)
 //   POST   /whep/:camera?exp&sig   viewer -> WHEP offer/answer bridge          (signed)
@@ -92,6 +92,10 @@ async function putSession(request, env, camera) {
     track: String(body.track || 'video'),
     at: Math.floor(Date.now() / 1000),
   };
+  // The device sends its Cloudflare app secret so the operator never sets it as
+  // a Worker secret — one fewer thing to paste at deploy. Falls back to
+  // env.CF_APP_SECRET for a manual setup.
+  if (body.secret) rec.secret = String(body.secret);
   // Publisher sessions go stale when the drone reconnects; a TTL keeps a dead
   // session id from lingering and serving a black stream forever.
   await env.SESSIONS.put(kvKey(camera), JSON.stringify(rec), { expirationTtl: 300 });
@@ -104,11 +108,13 @@ async function whep(request, env, camera) {
   const raw = await env.SESSIONS.get(kvKey(camera));
   if (!raw) return cors(json({ error: 'camera not publishing' }, 409));
   const rec = JSON.parse(raw);
+  const secret = rec.secret || env.CF_APP_SECRET;
+  if (!secret) return cors(json({ error: 'no Cloudflare app secret available' }, 500));
 
-  const sub = await cfCall(env, rec.appId, 'sessions/new');
+  const sub = await cfCall(rec.appId, secret, 'sessions/new');
   if (!sub.sessionId) return cors(json({ error: 'cloudflare: new session failed', detail: sub.errorDescription || '' }, 502));
 
-  const pull = await cfCall(env, rec.appId, `sessions/${sub.sessionId}/tracks/new`, {
+  const pull = await cfCall(rec.appId, secret, `sessions/${sub.sessionId}/tracks/new`, {
     sessionDescription: { type: 'offer', sdp: stripH265(offer) },
     tracks: [{ location: 'remote', sessionId: rec.sessionId, trackName: rec.track }],
   });
@@ -126,10 +132,10 @@ async function whep(request, env, camera) {
   }));
 }
 
-async function cfCall(env, appId, path, body) {
+async function cfCall(appId, secret, path, body) {
   const res = await fetch(CF_API + encodeURIComponent(appId) + '/' + path, {
     method: 'POST',
-    headers: { Authorization: 'Bearer ' + env.CF_APP_SECRET, 'Content-Type': 'application/json' },
+    headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
   return res.json();
