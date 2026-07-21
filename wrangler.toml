@@ -1,0 +1,21 @@
+name = "aircast-cf-bridge"
+main = "src/worker.js"
+compatibility_date = "2025-01-01"
+
+# Public WHEP viewer for Cloudflare-Realtime-published cameras. Independent of
+# aircast-api by design: publish, signalling and media are all on Cloudflare, so
+# viewers keep working when the backend is down.
+
+# KV holds the current publisher session id the device reports. The one-click
+# "Deploy to Cloudflare" button provisions this namespace in your account and
+# fills in the id automatically. For a manual deploy, create it once —
+#   npx wrangler kv namespace create SESSIONS
+# — and paste the id here.
+[[kv_namespaces]]
+binding = "SESSIONS"
+id = "PROVISIONED_ON_DEPLOY"
+
+# Secrets (set during the Deploy flow, or with `wrangler secret put` — never commit):
+#   CF_APP_SECRET   Cloudflare Realtime app secret (pulls tracks)
+#   SIGN_KEY        HMAC key shared with the device to sign/verify watch links
+#   DEVICE_TOKEN    bearer token the device uses to report session ids
