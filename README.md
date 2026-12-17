@@ -1,64 +1,33 @@
-# aircast-cf-bridge
+# aircast-share
 
-A Cloudflare Worker that gives a **public, no-login browser viewer** for cameras
-published to Cloudflare Realtime — and keeps working when `aircast-api` is down.
+Public share links for Aircast cameras, hosted by Aircast on Cloudflare.
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/aircast-one/aircast-cf-bridge)
+A device with public sharing on publishes each camera here over WHIP, signed in with its Aircast cloud token. The Worker publishes it to Aircast's Cloudflare Realtime app and remembers the live session. A share link opens a browser player that pulls that track through the same app, so viewers need no login or VPN, and the links keep working while aircast-api is down.
 
-One-click deploy into **your own** Cloudflare account. The deploy flow prompts
-for the **two keys** your device shows (Settings → Public viewer) — that's the
-whole setup. Your Cloudflare app secret is sent by the device automatically, so
-you never paste it. The device UI walks you through it.
+| Route | Who | What |
+|---|---|---|
+| `GET /key` | device token | The device's own key for signing share links |
+| `POST /whip/:camera` | device token | Publish a camera (WHIP) |
+| `DELETE /whip/:camera/:session` | device token | Stop publishing |
+| `GET /watch/:device/:camera?exp&sig` | signed link | Player page |
+| `POST /whep/:device/:camera?exp&sig` | signed link | Viewer WHEP pull |
 
-## Why
+Device tokens are aircast-api access tokens (`aud` `aircast-sfu`, scope `sfu:publish`), checked offline against the issuer's JWKS. A link's signature is `HMAC-SHA256(deviceKey, camera + "\n" + exp)`, where `deviceKey = HMAC-SHA256(SIGN_KEY, "device\n" + deviceID)`.
 
-Cloudflare Realtime has no public playback: pulling a track needs the app secret
-and the live publisher session id. This Worker holds the secret and reads the
-session id from KV (the device reports it on each publish), then bridges a
-standard WHEP handshake to Cloudflare. Media flows viewer ↔ Cloudflare edge; the
-Worker only brokers signalling.
+## Environments
 
-Nothing in the path touches `aircast-api` — publish, signalling and media all
-live on Cloudflare. Access is gated by an **HMAC-signed link** the device mints,
-verified at the edge, so gating also survives the backend being down.
+| | Domain | Issuer |
+|---|---|---|
+| `dev` | share.dev.aircast.one | https://api.dev.aircast.one |
+| `production` | share.aircast.one | https://api.aircast.one |
 
-```
-device ──publish──▶ Cloudflare Realtime
-   │  reports sessionId (Bearer DEVICE_TOKEN)
-   ▼
- Worker KV ◀── Worker ──WHEP bridge──▶ Cloudflare
-                  ▲
-viewer ──signed /watch link──┘   (media: viewer ↔ Cloudflare edge)
-```
+Each environment has its own Realtime app, KV namespace and the Worker secrets `REALTIME_APP_SECRET` and `SIGN_KEY`.
 
-## Routes
+Pushing to `master` deploys `dev`. Run the Deploy workflow with `production` to deploy production. Both need the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 
-| Method | Path | Who | Auth |
-|--------|------|-----|------|
-| `PUT` | `/session/:camera` | device reports `{appId, sessionId, track}` | `Bearer DEVICE_TOKEN` |
-| `DELETE` | `/session/:camera` | device clears on unpublish | `Bearer DEVICE_TOKEN` |
-| `GET` | `/watch/:camera?exp&sig` | viewer — HTML player | signed link |
-| `POST` | `/whep/:camera?exp&sig` | viewer — WHEP offer/answer | signed link |
+## Develop
 
-## Deploy
-
-```sh
-npm install
-npx wrangler kv namespace create SESSIONS   # paste the id into wrangler.toml
-npx wrangler secret put CF_APP_SECRET        # Cloudflare Realtime app secret
-npx wrangler secret put SIGN_KEY             # shared with the device
-npx wrangler secret put DEVICE_TOKEN         # shared with the device
-npx wrangler deploy
-```
-
-Point the device (Settings → Video streaming) at the deployed URL and the same
-`SIGN_KEY` / `DEVICE_TOKEN`. The device then reports session ids and mints
-`/watch/:camera?exp&sig` links for the overview page.
-
-BYO-infra: deploy this in the same Cloudflare account that owns the Realtime app.
-
-## Test
-
-```sh
-npm test    # node --test, no wrangler needed
+```bash
+npm ci
+npm test
 ```

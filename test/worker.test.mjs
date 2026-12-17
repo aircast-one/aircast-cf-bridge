@@ -1,8 +1,15 @@
-// Runs on Node's built-in test runner: `node --test`. Uses WebCrypto (global
-// in Node 20+) and a fake KV + fetch, so no wrangler/miniflare needed.
-import { test } from 'node:test';
+import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import worker, { _internal } from '../src/worker.js';
+
+const ISSUER = 'https://api.test.aircast.one';
+const DEVICE = '0b9c6c1e-2f4a-4c5e-9a7b-1d2e3f4a5b6c';
+const OTHER = '7f1e2d3c-4b5a-4968-8778-695a4b3c2d1e';
+const OFFER = 'v=0\na=mid:0\nm=video 9 UDP/TLS/RTP/SAVPF 96\na=rtpmap:96 H264/90000';
+const { privateKey, publicKey } = await generateKeyPair('RS256');
+const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
+const calls = [];
 
 function fakeKV() {
   const m = new Map();
@@ -14,115 +21,128 @@ function fakeKV() {
   };
 }
 
-function env(over = {}) {
-  return {
-    CF_APP_ID: 'app123',
-    CF_APP_SECRET: 'sekret',
-    SIGN_KEY: 'signing-key',
-    DEVICE_TOKEN: 'device-tok',
-    SESSIONS: fakeKV(),
-    ...over,
+function env() {
+  return { ISSUER, REALTIME_APP_ID: 'app123', REALTIME_APP_SECRET: 'sekret', SIGN_KEY: 'signing-key', SESSIONS: fakeKV() };
+}
+
+function token({ scope = 'sfu:publish device:tls', device = DEVICE, audience = 'aircast-sfu', issuer = ISSUER } = {}) {
+  return new SignJWT({ scope, device_id: device })
+    .setProtectedHeader({ alg: 'RS256', kid: 'k1', typ: 'at+jwt' })
+    .setIssuer(issuer)
+    .setAudience(audience)
+    .setIssuedAt()
+    .setExpirationTime('5m')
+    .sign(privateKey);
+}
+
+beforeEach(() => {
+  calls.length = 0;
+  globalThis.fetch = async (u, init = {}) => {
+    const url = String(u);
+    if (url === ISSUER + '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
+    calls.push({ url, auth: init.headers && init.headers.Authorization, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith('/sessions/new')) return Response.json({ sessionId: 'sess-' + calls.length });
+    return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0\nanswer' } });
   };
-}
-
-async function signedQuery(e, camera, ttl = 60) {
-  const exp = Math.floor(Date.now() / 1000) + ttl;
-  const sig = await _internal.sign(e.SIGN_KEY, camera + '\n' + exp);
-  return `?exp=${exp}&sig=${encodeURIComponent(sig)}`;
-}
-
-test('PUT /session requires the device token', async () => {
-  const e = env();
-  const bad = await worker.fetch(new Request('https://w/session/cam', {
-    method: 'PUT', headers: { Authorization: 'Bearer wrong' },
-    body: JSON.stringify({ appId: 'app123', sessionId: 'pub1' }),
-  }), e);
-  assert.equal(bad.status, 401);
-
-  const ok = await worker.fetch(new Request('https://w/session/cam', {
-    method: 'PUT', headers: { Authorization: 'Bearer device-tok' },
-    body: JSON.stringify({ appId: 'app123', sessionId: 'pub1', track: 'video' }),
-  }), e);
-  assert.equal(ok.status, 200);
-  assert.ok(await e.SESSIONS.get('cam:cam'));
 });
 
-test('watch page is gated by a valid signature', async () => {
-  const e = env();
-  const denied = await worker.fetch(new Request('https://w/watch/cam?exp=1&sig=nope'), e);
-  assert.equal(denied.status, 403);
+const call = (e, path, init = {}) => worker.fetch(new Request('https://share.test' + path, init), e);
+const asDevice = async (init = {}, claims) => ({ ...init, headers: { ...(init.headers || {}), Authorization: 'Bearer ' + (await token(claims)) } });
 
-  const q = await signedQuery(e, 'cam');
-  const ok = await worker.fetch(new Request('https://w/watch/cam' + q), e);
+async function link(e, device, camera, ttl = 60) {
+  const exp = Math.floor(Date.now() / 1000) + ttl;
+  const sig = await _internal.hmac(await _internal.deviceKey(e, device), camera + '\n' + exp);
+  return `/${device}/${camera}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+}
+
+test('only a device publish token gets the device its link key', async () => {
+  const e = env();
+  assert.equal((await call(e, '/key')).status, 401);
+  assert.equal((await call(e, '/key', await asDevice({}, { scope: 'sfu:view' }))).status, 401);
+  assert.equal((await call(e, '/key', await asDevice({}, { audience: 'someone-else' }))).status, 401);
+  assert.equal((await call(e, '/key', await asDevice({}, { issuer: 'https://evil.example' }))).status, 401);
+
+  const res = await call(e, '/key', await asDevice());
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).key, await _internal.deviceKey(e, DEVICE));
+  assert.notEqual(await _internal.deviceKey(e, DEVICE), await _internal.deviceKey(e, OTHER));
+});
+
+test('WHIP publishes the camera as a local track with the app secret and remembers the session', async () => {
+  const e = env();
+  const res = await call(e, '/whip/nose', await asDevice({ method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: OFFER }));
+
+  assert.equal(res.status, 201);
+  assert.equal(await res.text(), 'v=0\nanswer');
+  assert.equal(res.headers.get('Location'), '/whip/nose/sess-1');
+  assert.match(res.headers.get('Link'), /stun:stun\.cloudflare\.com/);
+  assert.deepEqual(calls.map((c) => c.url.replace('https://rtc.live.cloudflare.com/v1/apps/', '')), ['app123/sessions/new', 'app123/sessions/sess-1/tracks/new']);
+  assert.ok(calls.every((c) => c.auth === 'Bearer sekret'));
+  assert.deepEqual(calls[1].body.tracks, [{ location: 'local', mid: '0', trackName: 'video' }]);
+  assert.deepEqual(JSON.parse(e.SESSIONS.m.get(`live:${DEVICE}:nose`)), { sessionId: 'sess-1', track: 'video' });
+});
+
+test('WHIP refuses anonymous publishers and odd camera names', async () => {
+  const e = env();
+  assert.equal((await call(e, '/whip/nose', { method: 'POST', body: OFFER })).status, 401);
+  assert.equal((await call(e, '/whip/a%20b', await asDevice({ method: 'POST', body: OFFER }))).status, 400);
+  assert.equal((await call(e, '/whip/front%2Fleft', await asDevice({ method: 'POST', body: OFFER }))).status, 201);
+  assert.ok(e.SESSIONS.m.has(`live:${DEVICE}:front/left`));
+  assert.equal(calls.length, 2);
+});
+
+test('an ICE restart asks the device to publish again', async () => {
+  assert.equal((await call(env(), '/whip/nose/sess-1', { method: 'PATCH', body: OFFER })).status, 404);
+});
+
+test('a device stops only its own current session', async () => {
+  const e = env();
+  e.SESSIONS.m.set(`live:${DEVICE}:nose`, JSON.stringify({ sessionId: 'current', track: 'nose' }));
+
+  await call(e, '/whip/nose/stale', await asDevice({ method: 'DELETE' }));
+  await call(e, '/whip/nose/current', await asDevice({ method: 'DELETE' }, { device: OTHER }));
+  assert.ok(e.SESSIONS.m.has(`live:${DEVICE}:nose`));
+
+  await call(e, '/whip/nose/current', await asDevice({ method: 'DELETE' }));
+  assert.ok(!e.SESSIONS.m.has(`live:${DEVICE}:nose`));
+});
+
+test('the watch page opens only with a link signed by that device key', async () => {
+  const e = env();
+  assert.equal((await call(e, `/watch/${DEVICE}/nose?exp=1&sig=nope`)).status, 403);
+  assert.equal((await call(e, '/watch' + (await link(e, DEVICE, 'nose', -10)))).status, 403);
+
+  const forged = (await link(e, OTHER, 'nose')).replace(OTHER, DEVICE);
+  assert.equal((await call(e, '/watch' + forged)).status, 403);
+
+  const ok = await call(e, '/watch' + (await link(e, DEVICE, 'nose')));
   assert.equal(ok.status, 200);
   assert.match(await ok.text(), /RTCPeerConnection/);
 });
 
-test('expired signature is rejected', async () => {
+test('a viewer pulls the device camera live track through the app', async () => {
   const e = env();
-  const exp = Math.floor(Date.now() / 1000) - 10;
-  const sig = await _internal.sign(e.SIGN_KEY, 'cam\n' + exp);
-  const res = await worker.fetch(new Request(`https://w/watch/cam?exp=${exp}&sig=${sig}`), e);
-  assert.equal(res.status, 403);
-});
+  e.SESSIONS.m.set(`live:${DEVICE}:nose`, JSON.stringify({ sessionId: 'pub-sess', track: 'nose' }));
 
-test('WHEP bridges offer->answer via Cloudflare and returns the answer SDP', async () => {
-  const e = env();
-  await e.SESSIONS.put('cam:cam', JSON.stringify({ appId: 'app123', sessionId: 'pub-sess', track: 'video' }));
-
-  const calls = [];
-  globalThis.fetch = async (u, init) => {
-    calls.push({ u: String(u), body: init && init.body ? JSON.parse(init.body) : null, auth: init.headers.Authorization });
-    if (String(u).endsWith('/sessions/new')) return new Response(JSON.stringify({ sessionId: 'sub-sess' }));
-    return new Response(JSON.stringify({ sessionDescription: { type: 'answer', sdp: 'v=0\nanswer' } }));
-  };
-
-  const q = await signedQuery(e, 'cam');
-  const res = await worker.fetch(new Request('https://w/whep/cam' + q, {
-    method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: 'v=0\noffer',
-  }), e);
+  const res = await call(e, '/whep' + (await link(e, DEVICE, 'nose')), { method: 'POST', body: 'v=0\noffer' });
 
   assert.equal(res.status, 201);
-  assert.equal((await res.text()).trim(), 'v=0\nanswer');
   assert.equal(res.headers.get('Content-Type'), 'application/sdp');
-  // subscriber pulls the *publisher's* session id as a remote track
-  const pull = calls.find((c) => c.u.includes('/tracks/new'));
-  assert.equal(pull.body.tracks[0].sessionId, 'pub-sess');
-  assert.equal(pull.body.tracks[0].location, 'remote');
-  assert.equal(pull.auth, 'Bearer sekret'); // falls back to env.CF_APP_SECRET when the record has none
+  assert.deepEqual(calls[1].body.tracks, [{ location: 'remote', sessionId: 'pub-sess', trackName: 'nose' }]);
+  assert.equal(calls[1].auth, 'Bearer sekret');
 });
 
-test('WHEP uses the device-supplied secret from KV over env.CF_APP_SECRET', async () => {
-  const e = env({ CF_APP_SECRET: 'env-fallback' });
-  await e.SESSIONS.put('cam:cam', JSON.stringify({ appId: 'app123', sessionId: 'pub-sess', track: 'video', secret: 'device-secret' }));
-
-  let auth = null;
-  globalThis.fetch = async (u, init) => {
-    auth = init.headers.Authorization;
-    if (String(u).endsWith('/sessions/new')) return new Response(JSON.stringify({ sessionId: 'sub-sess' }));
-    return new Response(JSON.stringify({ sessionDescription: { type: 'answer', sdp: 'v=0\nanswer' } }));
-  };
-
-  const q = await signedQuery(e, 'cam');
-  await worker.fetch(new Request('https://w/whep/cam' + q, { method: 'POST', body: 'v=0\noffer' }), e);
-  assert.equal(auth, 'Bearer device-secret');
-});
-
-test('PUT /session stores a device-supplied secret', async () => {
+test('a viewer is told the camera is offline when nothing is published', async () => {
   const e = env();
-  await worker.fetch(new Request('https://w/session/cam', {
-    method: 'PUT', headers: { Authorization: 'Bearer device-tok' },
-    body: JSON.stringify({ appId: 'app123', sessionId: 'pub1', track: 'video', secret: 's3cr3t' }),
-  }), e);
-  const rec = JSON.parse(await e.SESSIONS.get('cam:cam'));
-  assert.equal(rec.secret, 's3cr3t');
-});
+  assert.equal((await call(e, '/whep' + (await link(e, DEVICE, 'nose')), { method: 'POST', body: 'v=0\noffer' })).status, 409);
 
-test('WHEP is 409 when the camera is not publishing', async () => {
-  const e = env();
-  const q = await signedQuery(e, 'cam');
-  const res = await worker.fetch(new Request('https://w/whep/cam' + q, { method: 'POST', body: 'v=0\noffer' }), e);
+  e.SESSIONS.m.set(`live:${DEVICE}:nose`, JSON.stringify({ sessionId: 'gone', track: 'nose' }));
+  globalThis.fetch = async (u) => (String(u).endsWith('/sessions/new')
+    ? Response.json({ sessionId: 'sub' })
+    : Response.json({ tracks: [{ errorDescription: 'track not found' }] }));
+  const res = await call(e, '/whep' + (await link(e, DEVICE, 'nose')), { method: 'POST', body: 'v=0\noffer' });
   assert.equal(res.status, 409);
+  assert.match((await res.json()).detail, /track not found/);
 });
 
 test('stripH265 drops H265 payloads and their rtx/fmtp lines, keeps H264', () => {

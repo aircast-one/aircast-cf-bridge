@@ -1,169 +1,164 @@
-// Public WHEP viewer for cameras published to Cloudflare Realtime.
-//
-// Cloudflare Realtime has no public playback: pulling a track needs the app
-// secret and the live publisher session id. This Worker holds the secret and
-// reads the session id from KV (the device reports it on every publish), then
-// bridges a standard WHEP handshake to Cloudflare's Sessions API. The media
-// still flows viewer <-> Cloudflare edge; the Worker only brokers signalling.
-//
-// Nothing here touches aircast-api: publish, signalling and media all live on
-// Cloudflare, so a viewer keeps working even when the backend is down. Access
-// is gated at the edge by an HMAC-signed link the device mints — an offline
-// check that also survives the backend being down.
-//
-// Routes:
-//   PUT    /session/:camera        device -> store {appId, sessionId, track, secret}  (Bearer DEVICE_TOKEN)
-//   DELETE /session/:camera        device -> clear                             (Bearer DEVICE_TOKEN)
-//   GET    /watch/:camera?exp&sig  viewer -> minimal HTML player               (signed)
-//   POST   /whep/:camera?exp&sig   viewer -> WHEP offer/answer bridge          (signed)
-//   OPTIONS *                      CORS preflight
-
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { STYLES } from './styles.js';
 
-const CF_API = 'https://rtc.live.cloudflare.com/v1/apps/';
+const REALTIME = 'https://rtc.live.cloudflare.com/v1/apps/';
+const ICE_SERVERS = '<stun:stun.cloudflare.com:3478>; rel="ice-server"';
+const LIVE_TTL = 7 * 24 * 3600;
+const CAMERA = /^[A-Za-z0-9._/-]{1,64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const jwks = new Map();
 
 export default {
   async fetch(request, env) {
     try {
       return await route(request, env);
     } catch (err) {
-      return json({ error: String(err && err.message || err) }, 500);
+      return json({ error: String((err && err.message) || err) }, 500);
     }
   },
 };
 
 async function route(request, env) {
   const url = new URL(request.url);
-  const parts = url.pathname.split('/').filter(Boolean);
-  const method = request.method;
+  const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+  const at = (method, name, length) => request.method === method && parts[0] === name && parts.length === length;
 
-  if (method === 'OPTIONS') return cors(new Response(null, { status: 204 }));
-
-  // Tailwind CSS bundled from aircastd, so the player looks identical.
-  if (parts[0] === 'assets' && parts[1] === 'output.css' && method === 'GET') {
+  if (request.method === 'OPTIONS') return withIce(cors(new Response(null, { status: 204 })));
+  if (at('GET', 'assets', 2) && parts[1] === 'output.css') {
     return new Response(STYLES, { headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'public, max-age=86400' } });
   }
-
-  // /session/:camera
-  if (parts[0] === 'session' && parts.length === 2) {
-    if (!authed(request, env)) return json({ error: 'unauthorized' }, 401);
-    const camera = decodeURIComponent(parts[1]);
-    if (method === 'PUT') return putSession(request, env, camera);
-    if (method === 'DELETE') { await env.SESSIONS.delete(kvKey(camera)); return json({ ok: true }); }
-    return json({ error: 'method not allowed' }, 405);
+  if (at('GET', 'key', 1)) return asDevice(request, env, async (id) => json({ key: await deviceKey(env, id) }));
+  if (at('POST', 'whip', 2)) return asDevice(request, env, (id) => publish(request, env, id, parts[1]));
+  if (at('PATCH', 'whip', 3)) return json({ error: 'publish again' }, 404);
+  if (at('DELETE', 'whip', 3)) return asDevice(request, env, (id) => unpublish(env, id, parts[1], parts[2]));
+  if (at('GET', 'watch', 3)) {
+    return (await signed(env, parts[1], parts[2], url.searchParams)) ? html(playerPage()) : html(deniedPage(), 403);
   }
-
-  // /watch/:camera
-  if (parts[0] === 'watch' && parts.length === 2 && method === 'GET') {
-    const camera = decodeURIComponent(parts[1]);
-    if (!(await verify(env, camera, url.searchParams))) return html(deniedPage(), 403);
-    return html(playerPage());
+  if (at('POST', 'whep', 3)) {
+    return (await signed(env, parts[1], parts[2], url.searchParams)) ? whep(request, env, parts[1], parts[2]) : json({ error: 'forbidden' }, 403);
   }
-
-  // /whep/:camera  and  /whep/:camera/:session (delete)
-  if (parts[0] === 'whep' && (parts.length === 2 || parts.length === 3)) {
-    const camera = decodeURIComponent(parts[1]);
-    if (method === 'POST' && parts.length === 2) {
-      if (!(await verify(env, camera, url.searchParams))) return cors(json({ error: 'forbidden' }, 403));
-      return whep(request, env, camera);
-    }
-    // WHEP resource teardown is a no-op for a pull session; Cloudflare reaps it.
-    if (method === 'DELETE') return cors(new Response(null, { status: 200 }));
-    return cors(json({ error: 'method not allowed' }, 405));
-  }
-
+  if (at('DELETE', 'whep', 4)) return cors(new Response(null, { status: 200 }));
   return json({ error: 'not found' }, 404);
 }
 
-function kvKey(camera) { return 'cam:' + camera; }
-
-function authed(request, env) {
-  const h = request.headers.get('Authorization') || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
-  return !!env.DEVICE_TOKEN && timingEqual(token, env.DEVICE_TOKEN);
+async function asDevice(request, env, handle) {
+  const id = await deviceID(request, env);
+  return id ? handle(id) : json({ error: 'unauthorized' }, 401);
 }
 
-async function putSession(request, env, camera) {
-  const body = await request.json().catch(() => null);
-  if (!body || !body.appId || !body.sessionId) return json({ error: 'need appId and sessionId' }, 400);
-  const rec = {
-    appId: String(body.appId),
-    sessionId: String(body.sessionId),
-    track: String(body.track || 'video'),
-    at: Math.floor(Date.now() / 1000),
-  };
-  // The device sends its Cloudflare app secret so the operator never sets it as
-  // a Worker secret — one fewer thing to paste at deploy. Falls back to
-  // env.CF_APP_SECRET for a manual setup.
-  if (body.secret) rec.secret = String(body.secret);
-  // Publisher sessions go stale when the drone reconnects; a TTL keeps a dead
-  // session id from lingering and serving a black stream forever.
-  await env.SESSIONS.put(kvKey(camera), JSON.stringify(rec), { expirationTtl: 300 });
-  return json({ ok: true });
-}
-
-async function whep(request, env, camera) {
-  const offer = await request.text();
-  if (!offer) return cors(json({ error: 'empty offer' }, 400));
-  const raw = await env.SESSIONS.get(kvKey(camera));
-  if (!raw) return cors(json({ error: 'camera not publishing' }, 409));
-  const rec = JSON.parse(raw);
-  const secret = rec.secret || env.CF_APP_SECRET;
-  if (!secret) return cors(json({ error: 'no Cloudflare app secret available' }, 500));
-
-  const sub = await cfCall(rec.appId, secret, 'sessions/new');
-  if (!sub.sessionId) return cors(json({ error: 'cloudflare: new session failed', detail: sub.errorDescription || '' }, 502));
-
-  const pull = await cfCall(rec.appId, secret, `sessions/${sub.sessionId}/tracks/new`, {
-    sessionDescription: { type: 'offer', sdp: stripH265(offer) },
-    tracks: [{ location: 'remote', sessionId: rec.sessionId, trackName: rec.track }],
-  });
-  const sd = pull.sessionDescription;
-  if (!sd || sd.type !== 'answer' || !sd.sdp) {
-    const detail = (pull.tracks && pull.tracks[0] && pull.tracks[0].errorDescription) || pull.errorDescription || '';
-    return cors(json({ error: 'cloudflare: pull track failed', detail }, 502));
+async function deviceID(request, env) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return '';
+  try {
+    const { payload } = await jwtVerify(auth.slice(7), keysOf(env.ISSUER), {
+      issuer: env.ISSUER,
+      audience: 'aircast-sfu',
+      algorithms: ['RS256'],
+      typ: 'at+jwt',
+    });
+    const id = String(payload.device_id || '');
+    return String(payload.scope || '').split(' ').includes('sfu:publish') && UUID.test(id) ? id.toLowerCase() : '';
+  } catch {
+    return '';
   }
-  return cors(new Response(sd.sdp, {
+}
+
+function keysOf(issuer) {
+  if (!jwks.has(issuer)) jwks.set(issuer, createRemoteJWKSet(new URL(issuer.replace(/\/+$/, '') + '/.well-known/jwks.json')));
+  return jwks.get(issuer);
+}
+
+function deviceKey(env, id) {
+  return hmac(env.SIGN_KEY, 'device\n' + id.toLowerCase());
+}
+
+async function signed(env, id, camera, params) {
+  const exp = params.get('exp') || '';
+  const sig = params.get('sig') || '';
+  if (!UUID.test(id) || !/^\d+$/.test(exp) || Number(exp) < Date.now() / 1000) return false;
+  return timingEqual(await hmac(await deviceKey(env, id), camera + '\n' + exp), sig);
+}
+
+function liveKey(id, camera) {
+  return 'live:' + id.toLowerCase() + ':' + camera;
+}
+
+async function publish(request, env, id, camera) {
+  if (!CAMERA.test(camera)) return json({ error: 'camera names use letters, digits, dot, dash, underscore and slash' }, 400);
+  const offer = await request.text();
+  const mid = (offer.match(/^a=mid:(\S+)/m) || [])[1];
+  if (!mid) return json({ error: 'the offer has no media section' }, 400);
+  const session = await realtime(env, 'sessions/new');
+  if (!session.sessionId) return json({ error: 'cloudflare: new session failed', detail: session.errorDescription || '' }, 502);
+  const push = await realtime(env, `sessions/${session.sessionId}/tracks/new`, {
+    sessionDescription: { type: 'offer', sdp: offer },
+    tracks: [{ location: 'local', mid, trackName: 'video' }],
+  });
+  const answer = push.sessionDescription;
+  if (!answer || answer.type !== 'answer' || !answer.sdp || trackError(push)) return json({ error: 'cloudflare: publish failed', detail: trackError(push) }, 502);
+  await env.SESSIONS.put(liveKey(id, camera), JSON.stringify({ sessionId: session.sessionId, track: 'video' }), { expirationTtl: LIVE_TTL });
+  return withIce(cors(new Response(answer.sdp, {
     status: 201,
-    headers: {
-      'Content-Type': 'application/sdp',
-      'Location': `/whep/${encodeURIComponent(camera)}/${sub.sessionId}`,
-    },
+    headers: { 'Content-Type': 'application/sdp', Location: `/whip/${encodeURIComponent(camera)}/${session.sessionId}` },
+  })));
+}
+
+async function unpublish(env, id, camera, sessionId) {
+  const raw = await env.SESSIONS.get(liveKey(id, camera));
+  if (raw && JSON.parse(raw).sessionId === sessionId) await env.SESSIONS.delete(liveKey(id, camera));
+  return cors(new Response(null, { status: 200 }));
+}
+
+async function whep(request, env, id, camera) {
+  const offer = await request.text();
+  if (!offer) return json({ error: 'empty offer' }, 400);
+  const raw = await env.SESSIONS.get(liveKey(id, camera));
+  if (!raw) return json({ error: 'camera not publishing' }, 409);
+  const live = JSON.parse(raw);
+  const session = await realtime(env, 'sessions/new');
+  if (!session.sessionId) return json({ error: 'cloudflare: new session failed', detail: session.errorDescription || '' }, 502);
+  const pull = await realtime(env, `sessions/${session.sessionId}/tracks/new`, {
+    sessionDescription: { type: 'offer', sdp: stripH265(offer) },
+    tracks: [{ location: 'remote', sessionId: live.sessionId, trackName: live.track }],
+  });
+  const answer = pull.sessionDescription;
+  if (!answer || answer.type !== 'answer' || !answer.sdp) return json({ error: 'camera not publishing', detail: trackError(pull) }, 409);
+  return cors(new Response(answer.sdp, {
+    status: 201,
+    headers: { 'Content-Type': 'application/sdp', Location: `/whep/${id}/${encodeURIComponent(camera)}/${session.sessionId}` },
   }));
 }
 
-async function cfCall(appId, secret, path, body) {
-  const res = await fetch(CF_API + encodeURIComponent(appId) + '/' + path, {
+async function realtime(env, path, body) {
+  const res = await fetch(REALTIME + encodeURIComponent(env.REALTIME_APP_ID) + '/' + path, {
     method: 'POST',
-    headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json' },
+    headers: { Authorization: 'Bearer ' + env.REALTIME_APP_SECRET, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
   return res.json();
 }
 
-// Cloudflare rejects the whole offer if an m-line advertises a codec it can't
-// pull (H265/HEVC, which QGC/GStreamer players offer). Drop those payloads. A
-// browser player page never offers H265, so this only matters for third-party
-// WHEP clients.
+function trackError(reply) {
+  return (reply.tracks && reply.tracks[0] && reply.tracks[0].errorDescription) || reply.errorDescription || '';
+}
+
 function stripH265(sdp) {
-  const drop = new Set();
-  for (const line of sdp.split('\n')) {
-    const m = line.match(/^a=rtpmap:(\d+)\s+([^/]+)\//i);
-    if (m && /^(h265|hevc)$/i.test(m[2])) drop.add(m[1]);
-  }
-  if (drop.size === 0) return sdp;
-  for (const line of sdp.split('\n')) {
-    const m = line.match(/^a=fmtp:(\d+)\s+.*apt=(\d+)/i);
-    if (m && drop.has(m[2])) drop.add(m[1]);
-  }
-  return sdp
-    .split('\n')
+  const lines = sdp.split('\n');
+  const hevc = lines
+    .map((line) => line.match(/^a=rtpmap:(\d+)\s+([^/]+)\//i))
+    .filter((m) => m && /^(h265|hevc)$/i.test(m[2]))
+    .map((m) => m[1]);
+  if (hevc.length === 0) return sdp;
+  const rtx = lines
+    .map((line) => line.match(/^a=fmtp:(\d+)\s+.*apt=(\d+)/i))
+    .filter((m) => m && hevc.includes(m[2]))
+    .map((m) => m[1]);
+  const drop = new Set([...hevc, ...rtx]);
+  return lines
     .map((line) => {
-      if (line.startsWith('m=video ')) {
-        const f = line.trim().split(/\s+/);
-        return [...f.slice(0, 3), ...f.slice(3).filter((pt) => !drop.has(pt))].join(' ');
-      }
-      return line;
+      if (!line.startsWith('m=video ')) return line;
+      const f = line.trim().split(/\s+/);
+      return [...f.slice(0, 3), ...f.slice(3).filter((pt) => !drop.has(pt))].join(' ');
     })
     .filter((line) => {
       const m = line.match(/^a=(rtpmap|fmtp|rtcp-fb):(\d+)/);
@@ -172,44 +167,31 @@ function stripH265(sdp) {
     .join('\n');
 }
 
-// --- signed-link verification (offline, no backend call) ---
-
-async function verify(env, camera, params) {
-  const exp = params.get('exp');
-  const sig = params.get('sig');
-  if (!exp || !sig) return false;
-  if (!/^\d+$/.test(exp) || Number(exp) < Math.floor(Date.now() / 1000)) return false;
-  const expected = await sign(env.SIGN_KEY, camera + '\n' + exp);
-  return timingEqual(expected, sig);
-}
-
-async function sign(key, msg) {
+async function hmac(key, msg) {
   const enc = new TextEncoder();
   const k = await crypto.subtle.importKey('raw', enc.encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const mac = await crypto.subtle.sign('HMAC', k, enc.encode(msg));
-  return b64url(new Uint8Array(mac));
+  return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode(msg))));
 }
 
 function b64url(bytes) {
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function timingEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let out = 0;
-  for (let i = 0; i < a.length; i++) out |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return out === 0;
+  return [...a].reduce((acc, ch, i) => acc | (ch.charCodeAt(0) ^ b.charCodeAt(i)), 0) === 0;
 }
 
-// --- responses ---
+function withIce(res) {
+  res.headers.set('Link', ICE_SERVERS);
+  return res;
+}
 
 function cors(res) {
   res.headers.set('Access-Control-Allow-Origin', '*');
-  res.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.headers.set('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
   res.headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-  res.headers.set('Access-Control-Expose-Headers', 'Location');
+  res.headers.set('Access-Control-Expose-Headers', 'Location, Link');
   return res;
 }
 
@@ -229,14 +211,6 @@ function deniedPage() {
 <p>This link is invalid, expired, or has been revoked.</p>`;
 }
 
-// playerPage ports aircastd's own /watch player (internal/web/templates/watch.templ):
-// a full-screen viewer with auto-hiding top/bottom chrome, play/pause, mute,
-// fullscreen and live stats, plus card overlays for connecting/error states —
-// using the same Tailwind theme (served at /assets/output.css). Device-only bits
-// (telemetry HUD, HLS fallback, /diagnose, back-to-/streaming) are dropped, and
-// the WHEP handshake targets this Worker's signed /whep endpoint. The one
-// Cloudflare-specific tweak: build the MediaStream from the track, since
-// Cloudflare's answer doesn't populate e.streams[0].
 function playerPage() {
   return `<!DOCTYPE html><html lang=en class=dark><head>
 <meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -265,9 +239,10 @@ function playerPage() {
 <script>
 (function(){
 "use strict";
-var ICE_MS=3000,RETRY_MIN=1500,RETRY_MAX=15000,POLL_MS=1000,STALL_TICKS=3,IDLE_MS=2800;
-var cam=location.pathname.split("/").filter(Boolean).pop()||"";
-var whepURL="/whep/"+encodeURIComponent(cam)+location.search;
+var ICE_MS=3000,RETRY_MIN=1500,RETRY_MAX=15000,POLL_MS=1000,STALL_TICKS=3,FIRST_FRAME_TICKS=15,IDLE_MS=2800;
+var path=location.pathname.split("/").filter(Boolean);
+var cam=decodeURIComponent(path[2]||"");
+var whepURL="/whep/"+path[1]+"/"+path[2]+location.search;
 var $=function(id){return document.getElementById(id)};
 var stage=$("stage"),video=$("v"),overlay=$("overlay"),card=$("card"),live=$("live"),stats=$("stats");
 $("camname").textContent=cam;
@@ -318,7 +293,7 @@ stats.textContent=(jb==null?"":Math.round(jb)+" ms · ")+Math.round(inbound.fram
 showLive();return}
 lastDecoded=decoded;stall++;if(stall<STALL_TICKS)return;
 if(packets===0)showState("warn","Waiting for video","Connected but no packets yet…");
-else if(recv===0)showState("warn","Can’t read the video","Receiving data but no complete frames — likely a codec this browser can’t assemble.");
+else if(recv===0)stall<FIRST_FRAME_TICKS?showState("loading","Starting stream…","Waiting for the camera’s next full picture."):showState("warn","Can’t read the video","Receiving data but no complete frames — likely a codec this browser can’t assemble.");
 else showState("warn","Can’t decode "+(codecMime||"this codec").replace("video/",""),"Receiving frames the browser can’t decode.");
 },POLL_MS);
 var pp=$("playpause");function syncPP(){pp.setAttribute("aria-label",video.paused?"Play":"Pause");pp.querySelector("[data-ic-play]").classList.toggle("hidden",!video.paused);pp.querySelector("[data-ic-pause]").classList.toggle("hidden",video.paused)}
@@ -335,5 +310,4 @@ start().catch(retry);
 </script></body></html>`;
 }
 
-// Exported for unit tests (Node import); ignored by the Workers runtime.
-export const _internal = { stripH265, sign, verify, timingEqual, b64url };
+export const _internal = { stripH265, hmac, deviceKey };
