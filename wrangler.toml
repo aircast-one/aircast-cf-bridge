@@ -3,14 +3,20 @@ main = "src/worker.js"
 compatibility_date = "2026-10-24"
 workers_dev = false
 
+[exports.ShareLink]
+type = "durable-object"
+storage = "sqlite"
+
 [env.dev]
 name = "aircast-share-dev"
 routes = [{ pattern = "share.dev.aircast.one", custom_domain = true }]
 vars = { ISSUER = "https://api.dev.aircast.one", REALTIME_APP_ID = "1f3d1c08cd58ec0df90f89569b5649d5" }
 kv_namespaces = [{ binding = "SESSIONS", id = "03d20f574351405e9b6b6648a982cc21" }]
+durable_objects = { bindings = [{ name = "LINKS", class_name = "ShareLink" }] }
 
 [env.production]
 name = "aircast-share"
 routes = [{ pattern = "share.aircast.one", custom_domain = true }]
 vars = { ISSUER = "https://api.aircast.one", REALTIME_APP_ID = "c6809c8bb4d8d98845ecf57f431894ce" }
 kv_namespaces = [{ binding = "SESSIONS", id = "ba7bd01a9c1a4491804131e8e81feccc" }]
+durable_objects = { bindings = [{ name = "LINKS", class_name = "ShareLink" }] }

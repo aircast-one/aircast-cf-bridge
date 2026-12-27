@@ -22,7 +22,7 @@ function fakeKV() {
 }
 
 function env() {
-  return { ISSUER, REALTIME_APP_ID: 'app123', REALTIME_APP_SECRET: 'sekret', SIGN_KEY: 'signing-key', SESSIONS: fakeKV() };
+  return { ISSUER, REALTIME_APP_ID: 'app123', REALTIME_APP_SECRET: 'sekret', SIGN_KEY: 'signing-key', SESSIONS: fakeKV(), LINKS: { idFromName: (name) => name, get: () => ({ fetch: async () => new Response() }) } };
 }
 
 function token({ scope = 'sfu:publish device:tls', device = DEVICE, audience = 'aircast-sfu', issuer = ISSUER } = {}) {
@@ -42,7 +42,7 @@ beforeEach(() => {
     if (url === ISSUER + '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
     calls.push({ url, auth: init.headers && init.headers.Authorization, body: init.body ? JSON.parse(init.body) : null });
     if (url.endsWith('/sessions/new')) return Response.json({ sessionId: 'sess-' + calls.length });
-    return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0\nanswer' } });
+    return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0\nanswer' }, tracks: [{ mid: '0' }] });
   };
 });
 
