@@ -4,6 +4,9 @@ import { STYLES } from './styles.js';
 const REALTIME = 'https://rtc.live.cloudflare.com/v1/apps/';
 const ICE_SERVERS = '<stun:stun.cloudflare.com:3478>; rel="ice-server"';
 const LIVE_TTL = 7 * 24 * 3600;
+const EXPIRES = /^\d{10}$/;
+const CUT_AGAIN_MS = 60_000;
+const ALREADY_CLOSED = 'close_track_error';
 const CAMERA = /^[A-Za-z0-9._/-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const jwks = new Map();
@@ -18,6 +21,57 @@ export default {
   },
 };
 
+export class ShareLink {
+  constructor(ctx, env) {
+    this.storage = ctx.storage;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const expires = Number(new URL(request.url).pathname.slice(1)) * 1000;
+    if (request.method === 'DELETE') {
+      await this.storage.put('off', true);
+      await this.storage.setAlarm(expires);
+      return new Response(null, { status: (await this.cutViewers()) ? 200 : 502 });
+    }
+    const viewer = request.method === 'POST' ? await request.json() : null;
+    if (await this.storage.get('off')) return new Response(null, { status: 410 });
+    if (viewer) {
+      await this.storage.put('viewer:' + viewer.session, viewer.mid);
+      await this.storage.setAlarm(expires);
+    }
+    return new Response(null, { status: 200 });
+  }
+
+  async alarm() {
+    if (!(await this.cutViewers())) return this.storage.setAlarm(Date.now() + CUT_AGAIN_MS);
+    await this.storage.deleteAll();
+  }
+
+  async cutViewers() {
+    const viewers = await this.storage.list({ prefix: 'viewer:' });
+    const cut = await Promise.all([...viewers].map(async ([key, mid]) => {
+      const gone = await cutViewer(this.env, key.slice('viewer:'.length), mid).catch(() => false);
+      if (gone) await this.storage.delete(key);
+      return gone;
+    }));
+    return cut.every(Boolean);
+  }
+}
+
+async function cutViewer(env, session, mid) {
+  const path = 'sessions/' + session;
+  const reply = await realtime(env, path + '/tracks/close', { tracks: [{ mid }], force: true }, 'PUT');
+  const track = reply.tracks && reply.tracks[0];
+  if (track && (!track.errorCode || track.errorCode === ALREADY_CLOSED)) return true;
+  return (await callRealtime(env, path, undefined, 'GET')).status === 410;
+}
+
+function linkState(env, id, camera, exp, init) {
+  const name = [id.toLowerCase(), camera, exp].join('\n');
+  return env.LINKS.get(env.LINKS.idFromName(name)).fetch('https://link/' + exp, init);
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
@@ -31,11 +85,12 @@ async function route(request, env) {
   if (at('POST', 'whip', 2)) return asDevice(request, env, (id) => publish(request, env, id, parts[1]));
   if (at('PATCH', 'whip', 3)) return json({ error: 'publish again' }, 404);
   if (at('DELETE', 'whip', 3)) return asDevice(request, env, (id) => unpublish(env, id, parts[1], parts[2]));
+  if (at('DELETE', 'links', 3)) return asDevice(request, env, (id) => turnOff(env, id, parts[1], parts[2]));
   if (at('GET', 'watch', 3)) {
-    return (await signed(env, parts[1], parts[2], url.searchParams)) ? html(playerPage()) : html(deniedPage(), 403);
+    return (await works(env, parts[1], parts[2], url.searchParams)) ? html(playerPage()) : html(deniedPage(), 403);
   }
   if (at('POST', 'whep', 3)) {
-    return (await signed(env, parts[1], parts[2], url.searchParams)) ? whep(request, env, parts[1], parts[2]) : json({ error: 'forbidden' }, 403);
+    return (await works(env, parts[1], parts[2], url.searchParams)) ? whep(request, env, parts[1], parts[2], url.searchParams.get('exp')) : json({ error: 'forbidden' }, 403);
   }
   if (at('DELETE', 'whep', 4)) return cors(new Response(null, { status: 200 }));
   return json({ error: 'not found' }, 404);
@@ -75,8 +130,18 @@ function deviceKey(env, id) {
 async function signed(env, id, camera, params) {
   const exp = params.get('exp') || '';
   const sig = params.get('sig') || '';
-  if (!UUID.test(id) || !/^\d+$/.test(exp) || Number(exp) < Date.now() / 1000) return false;
+  if (!UUID.test(id) || !EXPIRES.test(exp) || Number(exp) < Date.now() / 1000) return false;
   return timingEqual(await hmac(await deviceKey(env, id), camera + '\n' + exp), sig);
+}
+
+async function works(env, id, camera, params) {
+  return (await signed(env, id, camera, params)) && (await linkState(env, id, camera, params.get('exp'))).ok;
+}
+
+async function turnOff(env, id, camera, exp) {
+  if (!CAMERA.test(camera) || !EXPIRES.test(exp)) return json({ error: 'no such link' }, 400);
+  const { ok } = await linkState(env, id, camera, exp, { method: 'DELETE' });
+  return ok ? json({ status: 'off' }) : json({ error: 'the link is off for new viewers, but someone who is watching could not be cut off' }, 502);
 }
 
 function liveKey(id, camera) {
@@ -109,7 +174,7 @@ async function unpublish(env, id, camera, sessionId) {
   return cors(new Response(null, { status: 200 }));
 }
 
-async function whep(request, env, id, camera) {
+async function whep(request, env, id, camera, exp) {
   const offer = await request.text();
   if (!offer) return json({ error: 'empty offer' }, 400);
   const raw = await env.SESSIONS.get(liveKey(id, camera));
@@ -122,20 +187,27 @@ async function whep(request, env, id, camera) {
     tracks: [{ location: 'remote', sessionId: live.sessionId, trackName: live.track }],
   });
   const answer = pull.sessionDescription;
-  if (!answer || answer.type !== 'answer' || !answer.sdp) return json({ error: 'camera not publishing', detail: trackError(pull) }, 409);
+  if (!answer || answer.type !== 'answer' || !answer.sdp || trackError(pull)) return json({ error: 'camera not publishing', detail: trackError(pull) }, 409);
+  const mid = pull.tracks && pull.tracks[0] && pull.tracks[0].mid;
+  if (!mid) return json({ error: 'cloudflare: the viewer could not be cut off later' }, 502);
+  const joined = await linkState(env, id, camera, exp, { method: 'POST', body: JSON.stringify({ session: session.sessionId, mid }) });
+  if (!joined.ok) return json({ error: 'forbidden' }, 403);
   return cors(new Response(answer.sdp, {
     status: 201,
     headers: { 'Content-Type': 'application/sdp', Location: `/whep/${id}/${encodeURIComponent(camera)}/${session.sessionId}` },
   }));
 }
 
-async function realtime(env, path, body) {
-  const res = await fetch(REALTIME + encodeURIComponent(env.REALTIME_APP_ID) + '/' + path, {
-    method: 'POST',
+async function realtime(env, path, body, method = 'POST') {
+  return (await callRealtime(env, path, body, method)).json();
+}
+
+function callRealtime(env, path, body, method) {
+  return fetch(REALTIME + encodeURIComponent(env.REALTIME_APP_ID) + '/' + path, {
+    method,
     headers: { Authorization: 'Bearer ' + env.REALTIME_APP_SECRET, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
-  return res.json();
 }
 
 function trackError(reply) {
@@ -292,6 +364,8 @@ var jb=inbound.jitterBufferEmittedCount>0?(inbound.jitterBufferDelay/inbound.jit
 stats.textContent=(jb==null?"":Math.round(jb)+" ms · ")+Math.round(inbound.framesPerSecond||0)+" fps"+(inbound.frameHeight?" · "+inbound.frameHeight+"p":"");
 showLive();return}
 lastDecoded=decoded;stall++;if(stall<STALL_TICKS)return;
+if(decoded>0&&stall<FIRST_FRAME_TICKS)return showState("loading","Reconnecting…","The video stopped.");
+if(decoded>0)return retry();
 if(packets===0)showState("warn","Waiting for video","Connected but no packets yet…");
 else if(recv===0)stall<FIRST_FRAME_TICKS?showState("loading","Starting stream…","Waiting for the camera’s next full picture."):showState("warn","Can’t read the video","Receiving data but no complete frames — likely a codec this browser can’t assemble.");
 else showState("warn","Can’t decode "+(codecMime||"this codec").replace("video/",""),"Receiving frames the browser can’t decode.");
