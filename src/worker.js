@@ -11,11 +11,15 @@ const CAMERA = /^[A-Za-z0-9._/-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const jwks = new Map();
 const PLAYER_BUFFER = `
-var BUFFER_START_MS=150,BUFFER_STEP_MS=50,BUFFER_MAX_MS=300,FREEZE_WINDOW_POLLS=5,FREEZES_TO_GROW=2;
-function growBuffer(buffer,freezes){
+var BUFFER_MIN_MS=100,BUFFER_MAX_MS=250,BUFFER_STEP_MS=50,FREEZE_WINDOW_POLLS=5,FREEZES_TO_GROW=2,SMOOTH_POLLS_TO_SHRINK=10,SHRINK_WAIT_MAX_POLLS=80;
+var NEW_BUFFER={ms:BUFFER_MIN_MS,recent:[],smooth:0,wait:SMOOTH_POLLS_TO_SHRINK,shrunk:false};
+function nextBuffer(buffer,freezes){
 var recent=buffer.recent.concat(freezes).slice(-FREEZE_WINDOW_POLLS);
 var frozen=recent.reduce(function(sum,n){return sum+n},0);
-return frozen>=FREEZES_TO_GROW&&buffer.ms<BUFFER_MAX_MS?{ms:Math.min(buffer.ms+BUFFER_STEP_MS,BUFFER_MAX_MS),recent:[]}:{ms:buffer.ms,recent:recent};
+var smooth=freezes?0:buffer.smooth+1;
+if(frozen>=FREEZES_TO_GROW&&buffer.ms<BUFFER_MAX_MS)return {ms:buffer.ms+BUFFER_STEP_MS,recent:[],smooth:0,wait:buffer.shrunk?Math.min(buffer.wait*2,SHRINK_WAIT_MAX_POLLS):buffer.wait,shrunk:false};
+if(smooth>=buffer.wait&&buffer.ms>BUFFER_MIN_MS)return {ms:buffer.ms-BUFFER_STEP_MS,recent:[],smooth:0,wait:buffer.wait,shrunk:true};
+return {ms:buffer.ms,recent:recent,smooth:smooth,wait:buffer.wait,shrunk:buffer.shrunk};
 }
 function holdBuffer(receiver,ms){
 if("jitterBufferTarget" in receiver)receiver.jitterBufferTarget=ms;
@@ -329,7 +333,7 @@ var whepURL="/whep/"+path[1]+"/"+path[2]+location.search;
 var $=function(id){return document.getElementById(id)};
 var stage=$("stage"),video=$("v"),overlay=$("overlay"),card=$("card"),live=$("live"),stats=$("stats");
 $("camname").textContent=cam;
-var pc=null,retrying=false,backoff=RETRY_MIN,lastDecoded=-1,stall=0,codecMime="",receiver=null,lastFreezes=0,buffer={ms:BUFFER_START_MS,recent:[]};
+var pc=null,retrying=false,backoff=RETRY_MIN,lastDecoded=-1,stall=0,codecMime="",receiver=null,lastFreezes=0,buffer=NEW_BUFFER;
 function esc(s){var d=document.createElement("span");d.textContent=s==null?"":String(s);return d.innerHTML}
 function showState(kind,title,hint,actions){
 overlay.classList.remove("opacity-0","pointer-events-none");live.classList.add("hidden");
@@ -343,7 +347,7 @@ card.innerHTML=glyph+'<div class="text-base font-semibold text-foreground">'+esc
 function showLive(){overlay.classList.add("opacity-0","pointer-events-none");live.classList.remove("hidden")}
 video.addEventListener("error",function(){showState("err","Playback error","The browser couldn’t play this stream.",[{label:"Retry",onClick:hardRetry}])});
 async function start(){
-lastDecoded=-1;stall=0;codecMime="";receiver=null;lastFreezes=0;buffer={ms:buffer.ms,recent:[]};
+lastDecoded=-1;stall=0;codecMime="";receiver=null;lastFreezes=0;buffer=Object.assign({},buffer,{recent:[],smooth:0});
 showState("loading","Connecting…","Reaching "+cam);
 pc=new RTCPeerConnection();
 pc.addTransceiver("video",{direction:"recvonly"});
@@ -368,10 +372,10 @@ setInterval(async function(){
 if(!pc||pc.connectionState!=="connected")return;
 var st=await pc.getStats(),inbound=null;st.forEach(function(s){if(s.type==="inbound-rtp"&&s.kind==="video")inbound=s});
 if(!inbound)return;
-var freezes=inbound.freezeCount||0,grown=growBuffer(buffer,freezes-lastFreezes);
+var freezes=inbound.freezeCount||0,next=nextBuffer(buffer,freezes-lastFreezes);
 lastFreezes=freezes;
-if(receiver&&grown.ms!==buffer.ms)holdBuffer(receiver,grown.ms);
-buffer=grown;
+if(receiver&&next.ms!==buffer.ms)holdBuffer(receiver,next.ms);
+buffer=next;
 if(inbound.codecId){var c=st.get(inbound.codecId);if(c&&c.mimeType)codecMime=c.mimeType}
 var decoded=inbound.framesDecoded||0,packets=inbound.packetsReceived||0,recv=inbound.framesReceived||0;
 if(decoded>lastDecoded){lastDecoded=decoded;stall=0;
