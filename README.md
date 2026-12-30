@@ -15,7 +15,7 @@ A device publishes a camera here over WHIP while the camera has a share link, si
 
 Device tokens are aircast-api access tokens (`aud` `aircast-sfu`, scope `sfu:publish`), checked offline against the issuer's JWKS. A link's signature is `HMAC-SHA256(deviceKey, camera + "\n" + exp)`, where `deviceKey = HMAC-SHA256(SIGN_KEY, "device\n" + deviceID)`.
 
-The player holds 150 ms of video. When the video freezes twice within 5 seconds it holds 50 ms more, up to 300 ms, and keeps that until the page is loaded again. A good link stays as fast as it can, a rough one trades delay for smooth video.
+The player starts by holding 100 ms of video. When the video freezes twice within 5 seconds it holds 50 ms more, up to 250 ms. After 10 smooth seconds it holds 50 ms less again, down to 100 ms. When holding less made the video freeze, it waits twice as long before it tries again, up to 80 seconds.
 
 Each link that was watched or turned off has its own `ShareLink` Durable Object. It remembers the link's viewers, so turning the link off, or the link ending, closes their tracks in Realtime. It deletes itself when the link ends.
 
