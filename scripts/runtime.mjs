@@ -12,9 +12,14 @@ function fakeRealtime() {
   const sessions = new Map();
   const answer = { type: 'answer', sdp: 'v=0\nanswer' };
   const gone = () => Response.json({ errorCode: 'session_error' }, { status: 410 });
-  const failed = () => Response.json({ errorCode: 'internal_error' }, { status: 500 });
+  const failed = () => {
+    realtime.refused += 1;
+    return Response.json({ errorCode: 'internal_error' }, { status: 500 });
+  };
   const realtime = {
     broken: false,
+    refused: 0,
+    slowToMiss: Promise.resolve(),
     watching: () => [...sessions].filter(([, s]) => s.pulls && s.open && s.connected).map(([id]) => id),
     leave: (id) => sessions.set(id, { ...sessions.get(id), connected: false }),
     async answer(method, path, body) {
@@ -32,12 +37,12 @@ function fakeRealtime() {
         return Response.json({ sessionDescription: answer, tracks: [{ mid: '0', trackName: track.trackName }] });
       }
       if (realtime.broken) return failed();
-      if (!sessions.get(id).connected) return gone();
+      if (!sessions.get(id).connected) return realtime.slowToMiss.then(gone);
       if (method === 'PUT' && action === 'close' && body.force) {
         sessions.set(id, { ...sessions.get(id), open: false });
         return Response.json({ tracks: body.tracks });
       }
-      return method === 'GET' ? Response.json({ tracks: [{ mid: '0', status: 'active' }] }) : failed();
+      return failed();
     },
   };
   return realtime;
