@@ -12,6 +12,7 @@ const CUT_AT_ONCE = 6;
 const ALREADY_CLOSED = 'close_track_error';
 const CAMERA = /^[A-Za-z0-9._/-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DRONE_HOST = /^(localhost|127\.0\.0\.1|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d{1,3}){2}|[a-z0-9.-]+\.(local|ts\.net))$/;
 const jwks = new Map();
 const PLAYER_BUFFER = `
 var BUFFER_MIN_MS=100,BUFFER_MAX_MS=250,BUFFER_STEP_MS=50,FREEZE_WINDOW_POLLS=5,FREEZES_TO_GROW=2,SMOOTH_POLLS_TO_SHRINK=10,SHRINK_WAIT_MAX_POLLS=80;
@@ -107,6 +108,7 @@ async function route(request, env) {
   if (at('GET', 'assets', 2) && parts[1] === 'output.css') {
     return new Response(STYLES, { headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'public, max-age=86400' } });
   }
+  if (at('GET', 'cloudflare', 2) && parts[1] === 'connected') return backToDrone(url.searchParams);
   if (at('GET', 'key', 1)) return asDevice(request, env, async (id) => json({ key: await deviceKey(env, id) }));
   if (at('POST', 'whip', 2)) return asDevice(request, env, (id) => publish(request, env, id, parts[1]));
   if (at('PATCH', 'whip', 3)) return json({ error: 'publish again' }, 404);
@@ -120,6 +122,21 @@ async function route(request, env) {
   }
   if (at('DELETE', 'whep', 4)) return cors(new Response(null, { status: 200 }));
   return json({ error: 'not found' }, 404);
+}
+
+function backToDrone(params) {
+  const drone = droneOrigin(String(params.get('state')).split('.')[1]);
+  if (!drone) return json({ error: 'start again from the page of your drone' }, 400);
+  return new Response(null, { status: 302, headers: { Location: `${drone}/api/v1/extensions/@aircast/cloud/cloudflare/connected?${params}`, 'Referrer-Policy': 'no-referrer' } });
+}
+
+function droneOrigin(encoded) {
+  try {
+    const { protocol, hostname, origin } = new URL(atob(encoded.replaceAll('-', '+').replaceAll('_', '/')));
+    return ['http:', 'https:'].includes(protocol) && DRONE_HOST.test(hostname) ? origin : '';
+  } catch {
+    return '';
+  }
 }
 
 async function asDevice(request, env, handle) {
@@ -138,7 +155,8 @@ async function deviceID(request, env) {
       typ: 'at+jwt',
     });
     const id = String(payload.device_id || '');
-    return String(payload.scope || '').split(' ').includes('sfu:publish') && UUID.test(id) ? id.toLowerCase() : '';
+    const mayPublish = String(payload.scope || '').split(' ').includes('sfu:publish') && UUID.test(id);
+    return mayPublish && (!env.ONLY_DEVICE || env.ONLY_DEVICE.toLowerCase() === id.toLowerCase()) ? id.toLowerCase() : '';
   } catch {
     return '';
   }
