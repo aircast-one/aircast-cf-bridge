@@ -10,6 +10,7 @@ A device publishes a camera here over WHIP while the camera has a share link, si
 | `POST /whip/:camera` | device token | Publish a camera (WHIP) |
 | `DELETE /whip/:camera/:session` | device token | Stop publishing |
 | `DELETE /links/:camera/:exp` | device token | Turn a link off: new viewers are refused and everyone watching is cut off within seconds, retrying until it worked |
+| `GET /cloudflare/connected?code&state` | nobody | Where Cloudflare returns after somebody connects their account in the `@aircast/cloudflare` extension; sends the browser on to the drone named in `state`, on a private address only |
 | `GET /watch/:device/:camera?exp&sig` | signed link | Player page |
 | `POST /whep/:device/:camera?exp&sig` | signed link | Viewer WHEP pull |
 
@@ -18,6 +19,10 @@ Device tokens are aircast-api access tokens (`aud` `aircast-sfu`, scope `sfu:pub
 The player starts by holding 100 ms of video. When the video freezes twice within 5 seconds it holds 50 ms more, up to 250 ms. After 10 smooth seconds it holds 50 ms less again, down to 100 ms. When holding less made the video freeze, it waits twice as long before it tries again, up to 80 seconds.
 
 Each link that was watched or turned off has its own `ShareLink` Durable Object. It remembers the link's viewers, so turning the link off, or the link ending, closes their tracks in Realtime. It deletes itself when the link ends.
+
+## In a customer's own account
+
+The `@aircast/cloudflare` extension installs this Worker in the drone owner's Cloudflare account with `DRONE_ID` and `DRONE_KEY`. With `DRONE_KEY` set, that key is the only device token it takes and `ISSUER` is not used.
 
 ## Environments
 
