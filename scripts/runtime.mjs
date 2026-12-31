@@ -67,7 +67,7 @@ export async function startWorker(options = {}) {
     ...options,
     rootPath: outdir,
     modules: [{ type: 'ESModule', path: join(outdir, 'worker.js') }],
-    bindings: { ...workerOptions.bindings, REALTIME_APP_SECRET: 'sekret', SIGN_KEY: 'signing-key' },
+    bindings: { ...workerOptions.bindings, REALTIME_APP_SECRET: 'sekret', SIGN_KEY: 'signing-key', ...options.bindings },
     outboundService,
   }));
   const token = (device) => new SignJWT({ scope: 'sfu:publish', device_id: device })

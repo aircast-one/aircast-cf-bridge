@@ -10,6 +10,7 @@ A device publishes a camera here over WHIP while the camera has a share link, si
 | `POST /whip/:camera` | device token | Publish a camera (WHIP) |
 | `DELETE /whip/:camera/:session` | device token | Stop publishing |
 | `DELETE /links/:camera/:exp` | device token | Turn a link off: new viewers are refused and everyone watching is cut off within seconds, retrying until it worked |
+| `GET /cloudflare/connected?code&state` | nobody | Where Cloudflare returns after "connect your own Cloudflare"; sends the browser on to the drone named in `state`, on a private address only |
 | `GET /watch/:device/:camera?exp&sig` | signed link | Player page |
 | `POST /whep/:device/:camera?exp&sig` | signed link | Viewer WHEP pull |
 
