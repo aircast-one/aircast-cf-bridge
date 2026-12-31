@@ -127,7 +127,7 @@ async function route(request, env) {
 function backToDrone(params) {
   const drone = droneOrigin(String(params.get('state')).split('.')[1]);
   if (!drone) return json({ error: 'start again from the page of your drone' }, 400);
-  return new Response(null, { status: 302, headers: { Location: `${drone}/api/v1/extensions/@aircast/cloud/cloudflare/connected?${params}`, 'Referrer-Policy': 'no-referrer' } });
+  return new Response(null, { status: 302, headers: { Location: `${drone}/api/v1/extensions/@aircast/cloudflare/connected?${params}`, 'Referrer-Policy': 'no-referrer' } });
 }
 
 function droneOrigin(encoded) {
@@ -147,6 +147,7 @@ async function asDevice(request, env, handle) {
 async function deviceID(request, env) {
   const auth = request.headers.get('Authorization') || '';
   if (!auth.startsWith('Bearer ')) return '';
+  if (env.DRONE_KEY) return timingEqual(auth.slice(7), env.DRONE_KEY) ? env.DRONE_ID : '';
   try {
     const { payload } = await jwtVerify(auth.slice(7), keysOf(env.ISSUER), {
       issuer: env.ISSUER,
@@ -155,8 +156,7 @@ async function deviceID(request, env) {
       typ: 'at+jwt',
     });
     const id = String(payload.device_id || '');
-    const mayPublish = String(payload.scope || '').split(' ').includes('sfu:publish') && UUID.test(id);
-    return mayPublish && (!env.ONLY_DEVICE || env.ONLY_DEVICE.toLowerCase() === id.toLowerCase()) ? id.toLowerCase() : '';
+    return String(payload.scope || '').split(' ').includes('sfu:publish') && UUID.test(id) ? id.toLowerCase() : '';
   } catch {
     return '';
   }
