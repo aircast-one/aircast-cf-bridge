@@ -5,7 +5,10 @@ const REALTIME = 'https://rtc.live.cloudflare.com/v1/apps/';
 const ICE_SERVERS = '<stun:stun.cloudflare.com:3478>; rel="ice-server"';
 const LIVE_TTL = 7 * 24 * 3600;
 const EXPIRES = /^\d{10}$/;
-const CUT_AGAIN_MS = 60_000;
+const CUT_AGAIN_MS = 5_000;
+const CUT_QUICKLY_MS = 1_000;
+const CUT_PATIENTLY_MS = 20_000;
+const CUT_AT_ONCE = 6;
 const ALREADY_CLOSED = 'close_track_error';
 const CAMERA = /^[A-Za-z0-9._/-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -45,9 +48,9 @@ export class ShareLink {
   async fetch(request) {
     const expires = Number(new URL(request.url).pathname.slice(1)) * 1000;
     if (request.method === 'DELETE') {
-      await this.storage.put('off', true);
-      await this.storage.setAlarm(expires);
-      return new Response(null, { status: (await this.cutViewers()) ? 200 : 502 });
+      await this.storage.put('off', expires);
+      await this.storage.setAlarm(Date.now());
+      return new Response(null, { status: 200 });
     }
     const viewer = request.method === 'POST' ? await request.json() : null;
     if (await this.storage.get('off')) return new Response(null, { status: 410 });
@@ -59,27 +62,35 @@ export class ShareLink {
   }
 
   async alarm() {
-    if (!(await this.cutViewers())) return this.storage.setAlarm(Date.now() + CUT_AGAIN_MS);
-    await this.storage.deleteAll();
+    const cut = (await this.cutViewers(CUT_QUICKLY_MS)) || (await this.cutViewers(CUT_PATIENTLY_MS));
+    if (!cut) return this.storage.setAlarm(Date.now() + CUT_AGAIN_MS);
+    const offUntil = await this.storage.get('off');
+    return offUntil > Date.now() ? this.storage.setAlarm(offUntil) : this.storage.deleteAll();
   }
 
-  async cutViewers() {
-    const viewers = await this.storage.list({ prefix: 'viewer:' });
-    const cut = await Promise.all([...viewers].map(async ([key, mid]) => {
-      const gone = await cutViewer(this.env, key.slice('viewer:'.length), mid).catch(() => false);
-      if (gone) await this.storage.delete(key);
-      return gone;
-    }));
-    return cut.every(Boolean);
+  async cutViewers(patience) {
+    const viewers = [...(await this.storage.list({ prefix: 'viewer:' }))];
+    const batches = Array.from({ length: Math.ceil(viewers.length / CUT_AT_ONCE) }, (_, i) => viewers.slice(i * CUT_AT_ONCE, (i + 1) * CUT_AT_ONCE));
+    return batches.reduce(async (earlier, batch) => {
+      const allEarlier = await earlier;
+      const cut = await Promise.all(batch.map(([key, mid]) => this.cutViewer(key, mid, patience)));
+      return allEarlier && cut.every(Boolean);
+    }, Promise.resolve(true));
+  }
+
+  async cutViewer(key, mid, patience) {
+    const gone = await closeTrack(this.env, key.slice('viewer:'.length), mid, AbortSignal.timeout(patience)).catch(() => false);
+    if (gone) await this.storage.delete(key);
+    return gone;
   }
 }
 
-async function cutViewer(env, session, mid) {
-  const path = 'sessions/' + session;
-  const reply = await realtime(env, path + '/tracks/close', { tracks: [{ mid }], force: true }, 'PUT');
-  const track = reply.tracks && reply.tracks[0];
-  if (track && (!track.errorCode || track.errorCode === ALREADY_CLOSED)) return true;
-  return (await callRealtime(env, path, undefined, 'GET')).status === 410;
+async function closeTrack(env, session, mid, signal) {
+  const reply = await callRealtime(env, `sessions/${session}/tracks/close`, { tracks: [{ mid }], force: true }, 'PUT', signal);
+  if (reply.status === 410) return true;
+  const { tracks } = await reply.json();
+  const track = tracks && tracks[0];
+  return Boolean(track) && (!track.errorCode || track.errorCode === ALREADY_CLOSED);
 }
 
 function linkState(env, id, camera, exp, init) {
@@ -155,8 +166,8 @@ async function works(env, id, camera, params) {
 
 async function turnOff(env, id, camera, exp) {
   if (!CAMERA.test(camera) || !EXPIRES.test(exp)) return json({ error: 'no such link' }, 400);
-  const { ok } = await linkState(env, id, camera, exp, { method: 'DELETE' });
-  return ok ? json({ status: 'off' }) : json({ error: 'the link is off for new viewers, but someone who is watching could not be cut off' }, 502);
+  await linkState(env, id, camera, exp, { method: 'DELETE' });
+  return json({ status: 'off' });
 }
 
 function liveKey(id, camera) {
@@ -217,11 +228,12 @@ async function realtime(env, path, body, method = 'POST') {
   return (await callRealtime(env, path, body, method)).json();
 }
 
-function callRealtime(env, path, body, method) {
+function callRealtime(env, path, body, method, signal) {
   return fetch(REALTIME + encodeURIComponent(env.REALTIME_APP_ID) + '/' + path, {
     method,
     headers: { Authorization: 'Bearer ' + env.REALTIME_APP_SECRET, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
+    signal,
   });
 }
 

@@ -9,7 +9,7 @@ A device publishes a camera here over WHIP while the camera has a share link, si
 | `GET /key` | device token | The device's own key for signing share links |
 | `POST /whip/:camera` | device token | Publish a camera (WHIP) |
 | `DELETE /whip/:camera/:session` | device token | Stop publishing |
-| `DELETE /links/:camera/:exp` | device token | Turn a link off: new viewers are refused and everyone watching is cut off; `502` when somebody could not be cut off yet, ask again |
+| `DELETE /links/:camera/:exp` | device token | Turn a link off: new viewers are refused and everyone watching is cut off within seconds, retrying until it worked |
 | `GET /watch/:device/:camera?exp&sig` | signed link | Player page |
 | `POST /whep/:device/:camera?exp&sig` | signed link | Viewer WHEP pull |
 

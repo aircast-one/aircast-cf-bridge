@@ -18,6 +18,7 @@ const asDevice = async (path, init = {}, device = DEVICE) => call(path, { ...ini
 
 beforeEach(async () => {
   worker.realtime.broken = false;
+  worker.realtime.slowToMiss = Promise.resolve();
   assert.equal((await asDevice('/whip/nose', { method: 'POST', body: OFFER })).status, 201);
 });
 
@@ -49,12 +50,13 @@ test('a link that is turned off lets nobody in and cuts off who is watching, oth
 
   assert.equal(await off.turnOff(), 200);
 
-  assert.equal(worker.realtime.watching().length, 1);
   assert.equal(await off.open(), 403);
   assert.equal(await off.play(), 403);
+  await eventually(() => worker.realtime.watching().length === 1);
   assert.equal(await other.open(), 200);
   assert.equal(await other.turnOff(), 200);
   assert.equal(await other.turnOff(), 200, 'turning it off twice is fine');
+  await eventually(() => worker.realtime.watching().length === 0);
 });
 
 test('only the device can turn off its link', async () => {
@@ -66,22 +68,31 @@ test('only the device can turn off its link', async () => {
   assert.equal(await mine.turnOff(), 200);
 });
 
-test('a viewer that can not be cut off is told, and the next try finishes', async () => {
+test('a viewer that can not be cut off yet is cut off later, without asking again', async () => {
   const mine = await link();
   assert.equal(await mine.play(), 201);
   worker.realtime.broken = true;
-  assert.equal(await mine.turnOff(), 502);
-  assert.equal(await mine.play(), 403, 'new viewers are already refused');
-  worker.realtime.broken = false;
+  worker.realtime.refused = 0;
   assert.equal(await mine.turnOff(), 200);
-  assert.deepEqual(worker.realtime.watching(), []);
+  assert.equal(await mine.play(), 403, 'new viewers are already refused');
+  await eventually(() => worker.realtime.refused > 2);
+  assert.equal(worker.realtime.watching().length, 1);
+  worker.realtime.broken = false;
+  await eventually(() => worker.realtime.watching().length === 0);
 });
 
-test('a viewer that left long ago does not hold up turning a link off', async () => {
+test('viewers that left long ago do not hold up turning a link off, nor cutting off who is watching', async () => {
   const mine = await link();
-  assert.equal(await mine.play(), 201);
+  const visits = await Promise.all(Array.from({ length: 13 }, mine.play));
+  assert.ok(visits.every((status) => status === 201));
   worker.realtime.watching().map(worker.realtime.leave);
+  assert.equal(await mine.play(), 201);
+  const { promise, resolve } = Promise.withResolvers();
+  worker.realtime.slowToMiss = promise;
+
   assert.equal(await mine.turnOff(), 200);
+  await eventually(() => worker.realtime.watching().length === 0);
+  resolve();
 });
 
 test('a link ends by itself, also for who is watching', async () => {
