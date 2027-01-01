@@ -227,9 +227,10 @@ async function whep(request, env, id, camera, exp) {
   const session = await realtime(env, 'sessions/new');
   if (!session.sessionId) return json({ error: 'cloudflare: new session failed', detail: session.errorDescription || '' }, 502);
   const pull = await realtime(env, `sessions/${session.sessionId}/tracks/new`, {
-    sessionDescription: { type: 'offer', sdp: stripH265(offer) },
+    sessionDescription: { type: 'offer', sdp: offer },
     tracks: [{ location: 'remote', sessionId: live.sessionId, trackName: live.track }],
   });
+  if (/codec/i.test(trackError(pull))) return json({ error: 'this browser cannot play the camera', detail: trackError(pull) }, 415);
   const answer = pull.sessionDescription;
   if (!answer || answer.type !== 'answer' || !answer.sdp || trackError(pull)) return json({ error: 'camera not publishing', detail: trackError(pull) }, 409);
   const mid = pull.tracks && pull.tracks[0] && pull.tracks[0].mid;
@@ -257,31 +258,6 @@ function callRealtime(env, path, body, method, signal) {
 
 function trackError(reply) {
   return (reply.tracks && reply.tracks[0] && reply.tracks[0].errorDescription) || reply.errorDescription || '';
-}
-
-function stripH265(sdp) {
-  const lines = sdp.split('\n');
-  const hevc = lines
-    .map((line) => line.match(/^a=rtpmap:(\d+)\s+([^/]+)\//i))
-    .filter((m) => m && /^(h265|hevc)$/i.test(m[2]))
-    .map((m) => m[1]);
-  if (hevc.length === 0) return sdp;
-  const rtx = lines
-    .map((line) => line.match(/^a=fmtp:(\d+)\s+.*apt=(\d+)/i))
-    .filter((m) => m && hevc.includes(m[2]))
-    .map((m) => m[1]);
-  const drop = new Set([...hevc, ...rtx]);
-  return lines
-    .map((line) => {
-      if (!line.startsWith('m=video ')) return line;
-      const f = line.trim().split(/\s+/);
-      return [...f.slice(0, 3), ...f.slice(3).filter((pt) => !drop.has(pt))].join(' ');
-    })
-    .filter((line) => {
-      const m = line.match(/^a=(rtpmap|fmtp|rtcp-fb):(\d+)/);
-      return !(m && drop.has(m[2]));
-    })
-    .join('\n');
 }
 
 async function hmac(key, msg) {
@@ -391,6 +367,7 @@ var resp;
 try{resp=await fetch(whepURL,{method:"POST",headers:{"Content-Type":"application/sdp"},body:pc.localDescription.sdp})}
 catch(_){showState("err","Bridge unreachable","Couldn’t reach the video service. Retrying…");return retry()}
 if(resp.status===403)return showState("err","Link invalid","This link is invalid, expired, or has been revoked.");
+if(resp.status===415)return showState("warn","This browser can’t play this camera","The camera’s video format isn’t supported here. Open the link in a current version of Chrome or Safari.",[{label:"Try again",onClick:hardRetry}]);
 if(resp.status===409){showState("warn","Stream offline","The camera isn’t publishing right now.",[{label:"Try again",onClick:hardRetry}]);return retry()}
 if(!resp.ok){showState("warn","Server error "+resp.status,"The bridge rejected the request. Retrying…");return retry()}
 await pc.setRemoteDescription({type:"answer",sdp:await resp.text()});
@@ -433,4 +410,4 @@ start().catch(retry);
 </script></body></html>`;
 }
 
-export const _internal = { stripH265, hmac, deviceKey, PLAYER_BUFFER };
+export const _internal = { hmac, deviceKey, PLAYER_BUFFER };

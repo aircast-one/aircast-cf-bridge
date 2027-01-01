@@ -145,18 +145,22 @@ test('a viewer is told the camera is offline when nothing is published', async (
   assert.match((await res.json()).detail, /track not found/);
 });
 
-test('stripH265 drops H265 payloads and their rtx/fmtp lines, keeps H264', () => {
-  const sdp = [
-    'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99',
-    'a=rtpmap:96 H264/90000',
-    'a=rtpmap:98 H265/90000',
-    'a=fmtp:99 apt=98',
-    'a=rtpmap:99 rtx/90000',
-    'a=rtpmap:97 rtx/90000',
-    'a=fmtp:97 apt=96',
-  ].join('\n');
-  const out = _internal.stripH265(sdp);
-  assert.doesNotMatch(out, /H265/);
-  assert.match(out, /H264/);
-  assert.match(out.split('\n')[0], /^m=video 9 UDP\/TLS\/RTP\/SAVPF 96 97$/);
+test('a browser that can play H.265 keeps it in its offer, so H.265 cameras play', async () => {
+  const e = env();
+  e.SESSIONS.m.set(`live:${DEVICE}:nose`, JSON.stringify({ sessionId: 'pub-sess', track: 'nose' }));
+  const offer = 'v=0\nm=video 9 UDP/TLS/RTP/SAVPF 96 98\na=rtpmap:96 H264/90000\na=rtpmap:98 H265/90000';
+
+  await call(e, '/whep' + (await link(e, DEVICE, 'nose')), { method: 'POST', body: offer });
+
+  assert.equal(calls[1].body.sessionDescription.sdp, offer);
+});
+
+test('a browser that can not play the format of the camera is told so, not that the camera is offline', async () => {
+  const e = env();
+  e.SESSIONS.m.set(`live:${DEVICE}:nose`, JSON.stringify({ sessionId: 'pub-sess', track: 'nose' }));
+  globalThis.fetch = async (u) => (String(u).endsWith('/sessions/new')
+    ? Response.json({ sessionId: 'sub' })
+    : Response.json({ tracks: [{ errorDescription: "subscriber's SDP is missing the published track's codec" }] }));
+
+  assert.equal((await call(e, '/whep' + (await link(e, DEVICE, 'nose')), { method: 'POST', body: OFFER })).status, 415);
 });
